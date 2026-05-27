@@ -24,13 +24,15 @@ from pathlib import Path
 import polars as pl
 import psycopg2
 from psycopg2.extras import execute_values
+import os
+from dotenv import load_dotenv
+load_dotenv()
 
 # ── Config ────────────────────────────────────────────────────────────────────
-CONN_STRING  = "host=localhost port=5432 dbname=energy user=esl password=password"
-RAW_DATA_DIR = Path("./data_raw")
 PAGE_SIZE    = 5000
 
-
+CONN_STRING  = os.getenv("DATABASE_URL")
+RAW_DATA_DIR = Path(os.getenv("RAW_DATA_DIR"))
 # ── DB helpers ────────────────────────────────────────────────────────────────
 
 def get_conn():

@@ -23,9 +23,15 @@ import numpy as np
 import pandas as pd
 import psycopg2
 from psycopg2.extras import execute_values
+import os
+from dotenv import load_dotenv
+load_dotenv()
 
 # ── Config ────────────────────────────────────────────────────────────────────
-CONN_STRING = "host=localhost port=5432 dbname=energy user=esl password=password"
+CONN_STRING = os.getenv("DATABASE_URL")
+USD_EUR = float(os.getenv("USD_EUR", "0.92"))
+
+
 PAGE_SIZE   = 5000
 
 # Parametri tecnici per calcolo spread
