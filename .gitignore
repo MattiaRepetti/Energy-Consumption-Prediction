@@ -223,3 +223,5 @@ data_raw/
 figures/*.png
 __pycache__/
 *.pyc
+"data_raw/" 
+".env" 
