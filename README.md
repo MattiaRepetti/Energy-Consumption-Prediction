@@ -170,6 +170,11 @@ docker exec -i energy_tsdb psql -U esl -d energy < init_silver.sql
 | `gas_co2.csv` | Auto-downloaded by `01_ingestion.py` (yfinance) |
 | `coal_prices.csv` | [Investing.com](https://www.investing.com/commodities/coal-(api2)-cif-ara-futures-historical-data) — download as CSV, rename to `coal_prices.csv` |
 
+> **Note:** raw data files are not included in this repository.
+> See the Setup section for instructions on how to download each source.
+> Data from Investing.com is used for personal research purposes only
+> and is not redistributed.
+
 **Run the pipeline:**
 
 ```python
