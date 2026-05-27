@@ -178,3 +178,20 @@ SELECT
 FROM silver_prices_daily
 WHERE clean_spark_spread IS NOT NULL
 ORDER BY date_utc DESC;
+
+CREATE TABLE IF NOT EXISTS bronze_prices_coal (
+    id              BIGSERIAL,
+    date_utc        TIMESTAMPTZ     NOT NULL,
+    price_usd_tonne DOUBLE PRECISION,
+    source_file     TEXT            NOT NULL,
+    loaded_at       TIMESTAMPTZ     NOT NULL DEFAULT NOW()
+);
+
+SELECT create_hypertable(
+    'bronze_prices_coal', 'date_utc',
+    chunk_time_interval => INTERVAL '1 year',
+    if_not_exists => TRUE
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bronze_coal_date
+    ON bronze_prices_coal (date_utc);

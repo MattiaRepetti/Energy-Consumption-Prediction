@@ -3,7 +3,7 @@ load_silver.py — Trasforma i dati bronze nel layer silver.
 
 Ordine di esecuzione:
     1. load_silver_load_hourly()
-    2. load_silver_prices_daily()
+    2. load_silver_prices_daily()      ← ora include coal dinamico
     3. load_silver_market_monthly()
 
 Uso da notebook:
@@ -33,7 +33,13 @@ ETA_GAS    = 0.52
 ETA_COAL   = 0.38
 EF_GAS     = 0.34
 EF_COAL    = 0.85
-P_COAL_MWH = 14.74   # ARA ~120€/t / 8.14 MWh/t
+P_COAL_MWH_FALLBACK = 14.74   # ARA proxy fisso — usato solo se coal dinamico non disponibile
+
+# USD → EUR tasso di cambio proxy (aggiorna se vuoi precisione)
+USD_EUR = 0.92
+
+# Contenuto energetico carbone: 1 tonne hard coal ≈ 8.14 MWh termici
+COAL_MWH_PER_TONNE = 8.14
 
 # Festività italiane (mese, giorno)
 IT_HOLIDAYS = {
@@ -85,26 +91,37 @@ def f(v):
     return None if pd.isna(v) else float(v)
 
 
-def calc_spreads(ttf, eua, price_el) -> dict:
+def calc_spreads(ttf, eua, price_el, coal_mwh=None) -> dict:
+    """
+    Calcola tutti gli spread per una riga giornaliera.
+
+    coal_mwh: prezzo carbone in €/MWh_th (dinamico se disponibile).
+              Se None usa il proxy fisso P_COAL_MWH_FALLBACK.
+    """
+    p_coal = coal_mwh if coal_mwh is not None else P_COAL_MWH_FALLBACK
+
     out = dict(
         mc_gas_eur_mwh=None, mc_coal_eur_mwh=None,
         spark_spread=None, dark_spread=None,
         clean_spark_spread=None, clean_dark_spread=None,
         fuel_switch_price=None, coal_is_marginal=None,
     )
+
     if ttf is not None and eua is not None:
         out["mc_gas_eur_mwh"]    = ttf / ETA_GAS + eua * EF_GAS
-        out["mc_coal_eur_mwh"]   = P_COAL_MWH / ETA_COAL + eua * EF_COAL
+        out["mc_coal_eur_mwh"]   = p_coal / ETA_COAL + eua * EF_COAL
         out["fuel_switch_price"] = ETA_GAS * (
-            P_COAL_MWH / ETA_COAL + eua * (EF_COAL - EF_GAS)
+            p_coal / ETA_COAL + eua * (EF_COAL - EF_GAS)
         )
+
     if price_el is not None and ttf is not None and eua is not None:
         out["spark_spread"]       = price_el - ttf / ETA_GAS
-        out["dark_spread"]        = price_el - P_COAL_MWH / ETA_COAL
+        out["dark_spread"]        = price_el - p_coal / ETA_COAL
         out["clean_spark_spread"] = price_el - ttf / ETA_GAS  - eua * EF_GAS
-        out["clean_dark_spread"]  = price_el - P_COAL_MWH / ETA_COAL - eua * EF_COAL
+        out["clean_dark_spread"]  = price_el - p_coal / ETA_COAL - eua * EF_COAL
         if out["fuel_switch_price"] is not None:
             out["coal_is_marginal"] = ttf > out["fuel_switch_price"]
+
     return out
 
 
@@ -114,6 +131,17 @@ def dedup(rows: list) -> list:
     for row in rows:
         seen[row[0]] = row
     return list(seen.values())
+
+
+def _table_exists(conn, table: str) -> bool:
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT EXISTS (
+                SELECT FROM information_schema.tables
+                WHERE table_name = %s
+            )
+        """, (table,))
+        return cur.fetchone()[0]
 
 
 # ── Silver Load Hourly ────────────────────────────────────────────────────────
@@ -147,9 +175,9 @@ def load_silver_load_hourly(conn, truncate: bool = True):
             source_file
         ) VALUES %s
         ON CONFLICT (date_utc) DO UPDATE SET
-            load_mw    = EXCLUDED.load_mw,
+            load_mw     = EXCLUDED.load_mw,
             source_file = EXCLUDED.source_file,
-            created_at = NOW()
+            created_at  = NOW()
     """
 
     rows_out = []
@@ -187,7 +215,7 @@ def load_silver_prices_daily(conn, truncate: bool = True):
         truncate_table(conn, "silver_prices_daily")
         print("  Tabella svuotata")
 
-    # Commodity giornaliero — AVG gestisce duplicati
+    # ── Commodity giornaliero (TTF + EUA) ─────────────────────────────────────
     with conn.cursor() as cur:
         cur.execute("""
             SELECT DATE(date_utc) AS day,
@@ -199,7 +227,11 @@ def load_silver_prices_daily(conn, truncate: bool = True):
         """)
         comm_rows = cur.fetchall()
 
-    # Prezzi elettricità mensili
+    if not comm_rows:
+        print("  Nessun dato commodity — skip")
+        return
+
+    # ── Prezzi elettricità (mensili) ──────────────────────────────────────────
     with conn.cursor() as cur:
         cur.execute("""
             SELECT DATE(date_utc) AS day, AVG(price_eur_mwh) AS price_el
@@ -210,11 +242,23 @@ def load_silver_prices_daily(conn, truncate: bool = True):
         """)
         el_rows = cur.fetchall()
 
-    if not comm_rows:
-        print("  Nessun dato commodity — skip")
-        return
+    # ── Coal ARA (dinamico, se disponibile) ───────────────────────────────────
+    coal_rows = []
+    if _table_exists(conn, "bronze_prices_coal"):
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT DATE(date_utc) AS day,
+                       AVG(price_usd_tonne) AS coal_usd_tonne
+                FROM bronze_prices_coal
+                GROUP BY 1
+                ORDER BY 1
+            """)
+            coal_rows = cur.fetchall()
+        print(f"  Coal ARA: {len(coal_rows)} giorni disponibili")
+    else:
+        print("  Coal ARA: tabella non trovata — uso proxy fisso ARA")
 
-    # DataFrame tutti tz-naive per evitare il join error
+    # ── Costruisci DataFrame base ─────────────────────────────────────────────
     comm_df = pd.DataFrame(comm_rows, columns=["day","ttf","eua"])
     comm_df["day"] = pd.to_datetime(comm_df["day"]).dt.tz_localize(None)
     comm_df = comm_df.set_index("day")
@@ -223,7 +267,6 @@ def load_silver_prices_daily(conn, truncate: bool = True):
     el_df["day"] = pd.to_datetime(el_df["day"]).dt.tz_localize(None)
     el_df = el_df.set_index("day")
 
-    # Indice giornaliero completo — tz-naive
     date_range = pd.date_range(
         start=comm_df.index.min(),
         end=comm_df.index.max(),
@@ -235,19 +278,33 @@ def load_silver_prices_daily(conn, truncate: bool = True):
     df = df.join(comm_df, how="left")
     df = df.join(el_df.reindex(df.index, method="ffill"), how="left")
 
-    # Flag interpolazione
+    # ── Coal dinamico ─────────────────────────────────────────────────────────
+    if coal_rows:
+        coal_df = pd.DataFrame(coal_rows, columns=["day","coal_usd_tonne"])
+        coal_df["day"] = pd.to_datetime(coal_df["day"]).dt.tz_localize(None)
+        coal_df = coal_df.set_index("day")
+        df = df.join(coal_df, how="left")
+        df["coal_usd_tonne"] = df["coal_usd_tonne"].ffill(limit=7)
+        # Converti USD/tonne → EUR/MWh_th
+        df["coal_eur_mwh"] = df["coal_usd_tonne"] * USD_EUR / COAL_MWH_PER_TONNE
+    else:
+        df["coal_eur_mwh"] = None   # usa fallback fisso in calc_spreads
+
+    # ── Flag interpolazione ───────────────────────────────────────────────────
     df["ttf_interp"] = df["ttf"].isna()
     df["eua_interp"] = df["eua"].isna()
     df["el_interp"]  = df["price_el"].isna()
 
-    # Forward fill
+    # ── Forward fill ──────────────────────────────────────────────────────────
     df["ttf"]      = df["ttf"].ffill(limit=3)
     df["eua"]      = df["eua"].ffill(limit=3)
     df["price_el"] = df["price_el"].ffill(limit=31)
 
     print(f"  Giorni: {len(df):,} | TTF: {df['ttf'].notna().sum()} | "
-          f"EUA: {df['eua'].notna().sum()} | El: {df['price_el'].notna().sum()}")
+          f"EUA: {df['eua'].notna().sum()} | El: {df['price_el'].notna().sum()} | "
+          f"Coal dinamico: {df['coal_eur_mwh'].notna().sum()}")
 
+    # ── Insert ────────────────────────────────────────────────────────────────
     sql = """
         INSERT INTO silver_prices_daily (
             date_utc,
@@ -262,19 +319,23 @@ def load_silver_prices_daily(conn, truncate: bool = True):
             ttf_eur_mwh        = EXCLUDED.ttf_eur_mwh,
             eua_eur_tonne      = EXCLUDED.eua_eur_tonne,
             price_el_eur_mwh   = EXCLUDED.price_el_eur_mwh,
+            mc_coal_eur_mwh    = EXCLUDED.mc_coal_eur_mwh,
             clean_spark_spread = EXCLUDED.clean_spark_spread,
+            clean_dark_spread  = EXCLUDED.clean_dark_spread,
             fuel_switch_price  = EXCLUDED.fuel_switch_price,
+            coal_is_marginal   = EXCLUDED.coal_is_marginal,
             created_at         = NOW()
     """
 
     rows_out = []
     for day, row in df.iterrows():
-        ttf      = f(row["ttf"])
-        eua      = f(row["eua"])
-        price_el = f(row["price_el"])
-        sp = calc_spreads(ttf, eua, price_el)
+        ttf       = f(row["ttf"])
+        eua       = f(row["eua"])
+        price_el  = f(row["price_el"])
+        coal_mwh  = f(row["coal_eur_mwh"])   # None se non disponibile
 
-        # Converti a datetime UTC-aware per PostgreSQL
+        sp = calc_spreads(ttf, eua, price_el, coal_mwh=coal_mwh)
+
         day_utc = day.to_pydatetime().replace(tzinfo=tz.utc)
 
         rows_out.append((
@@ -310,7 +371,6 @@ def load_silver_market_monthly(conn, truncate: bool = True):
         truncate_table(conn, "silver_market_monthly")
         print("  Tabella svuotata")
 
-    # Load aggregato mensile
     with conn.cursor() as cur:
         cur.execute("""
             SELECT
@@ -333,14 +393,12 @@ def load_silver_market_monthly(conn, truncate: bool = True):
     load_df["month_utc"] = pd.to_datetime(load_df["month_utc"])
     load_df = load_df.set_index("month_utc")
 
-    # Load anomaly
     load_df["load_rolling_12m"] = load_df["avg_load_mw"].rolling(12, min_periods=3).mean()
     load_df["load_anomaly_pct"] = (
         (load_df["avg_load_mw"] - load_df["load_rolling_12m"])
         / load_df["load_rolling_12m"] * 100
     )
 
-    # Prezzi aggregati mensili
     with conn.cursor() as cur:
         cur.execute("""
             SELECT
@@ -380,6 +438,8 @@ def load_silver_market_monthly(conn, truncate: bool = True):
         ON CONFLICT (month_utc) DO UPDATE SET
             avg_load_mw      = EXCLUDED.avg_load_mw,
             clean_spark_avg  = EXCLUDED.clean_spark_avg,
+            clean_dark_avg   = EXCLUDED.clean_dark_avg,
+            fuel_switch_avg  = EXCLUDED.fuel_switch_avg,
             load_anomaly_pct = EXCLUDED.load_anomaly_pct,
             created_at       = NOW()
     """
@@ -390,7 +450,6 @@ def load_silver_market_monthly(conn, truncate: bool = True):
         y = int(row["month_utc"].year)
         m_sin, m_cos = sin_cos(m - 1, 12)
 
-        # Assicura UTC-aware
         month_utc = row["month_utc"].to_pydatetime()
         if month_utc.tzinfo is None:
             month_utc = month_utc.replace(tzinfo=tz.utc)
@@ -402,7 +461,7 @@ def load_silver_market_monthly(conn, truncate: bool = True):
             f(row.get("load_std_mw")),
             int(row["n_hours"]) if pd.notna(row.get("n_hours")) else None,
             f(row.get("load_anomaly_pct")),
-            f(row.get("ttf_avg")),        f(row.get("eua_avg")),
+            f(row.get("ttf_avg")),       f(row.get("eua_avg")),
             f(row.get("price_el_avg")),
             f(row.get("clean_spark_avg")), f(row.get("clean_dark_avg")),
             f(row.get("fuel_switch_avg")),
@@ -423,7 +482,7 @@ def silver_summary(conn):
     tables = {
         "silver_load_hourly":    "date_utc",
         "silver_prices_daily":   "date_utc",
-        "silver_market_monthly": "month_utc",   
+        "silver_market_monthly": "month_utc",
     }
     for t, ts_col in tables.items():
         try:
