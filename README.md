@@ -1,5 +1,11 @@
 # Energy-Data-Analysis
 
+![Python](https://img.shields.io/badge/Python-3.11+-blue?logo=python&logoColor=white)
+![TimescaleDB](https://img.shields.io/badge/TimescaleDB-PostgreSQL-orange?logo=postgresql&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
+![License](https://img.shields.io/badge/License-MIT-green)
+![Status](https://img.shields.io/badge/Status-In%20Progress-yellow)
+
 Fundamental analysis of the Italian power market — from raw data ingestion to structured storage, economic signal generation, and systematic trading signals.
 
 Built entirely on public data sources. No proprietary data required.
